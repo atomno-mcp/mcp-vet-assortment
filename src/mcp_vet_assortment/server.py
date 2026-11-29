@@ -1,0 +1,140 @@
+"""FastMCP entry point for the accounted API."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+from . import __version__
+from .client import MAX_BODY_BYTES, PATH, ApiClient
+from .config import PREFIX, Settings
+from .errors import DeliveryError
+from .schemas import (
+    MAX_ROW_ID_LENGTH,
+    MAX_ROWS,
+    MAX_TEXT_LENGTH,
+    SOURCE_VERSION,
+    OperationKey,
+    Request,
+    Response,
+)
+
+PACKAGE = "atomno-mcp-vet-assortment"
+DESCRIPTION = "Сверка регистрационных номеров ветеринарных препаратов и кормовых добавок по реестрам Россельхознадзора."
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+@asynccontextmanager
+async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, ApiClient]]:
+    client = ApiClient(Settings.from_env())
+    try:
+        yield {"api": client}
+    finally:
+        await client.aclose()
+
+
+mcp = FastMCP(
+    "mcp-vet-assortment",
+    version=__version__,
+    instructions=DESCRIPTION,
+    lifespan=_lifespan,
+    mask_error_details=True,
+)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+    ),
+    output_schema=Response.model_json_schema(),
+)
+async def check_veterinary_assortment(
+    request: Request, ctx: Context, idempotency_key: OperationKey | None = None
+) -> dict[str, Any]:
+    """Сверить регистрационные номера с выпуском реестров Россельхознадзора от 09.10.2026.
+
+    Укажите реестр vet для препаратов или feed для добавок. Ответ включает
+    точные совпадения и неоднозначности. Запрос учитывается в квоте API.
+    """
+    client = ctx.lifespan_context["api"]
+    try:
+        result = await client.query(request, idempotency_key)
+    except DeliveryError as exc:
+        raise ToolError(str(exc)) from None
+    return result.model_dump(mode="json", exclude_unset=True)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+def describe_contract() -> dict[str, Any]:
+    """Показать версии источников, лимиты и ограничения услуги. Квота не расходуется."""
+    return {
+        "source": "Россельхознадзор, реестры ветеринарных лекарственных препаратов и кормовых добавок",
+        "source_version": SOURCE_VERSION,
+        "registries": {"vet": "Ветеринарные препараты", "feed": "Кормовые добавки"},
+        "required_row_fields": ["registry", "registration_number"],
+        "optional_row_fields": ["row_id", "name", "series", "form"],
+        "max_rows": MAX_ROWS,
+        "max_text_length": MAX_TEXT_LENGTH,
+        "max_row_id_length": MAX_ROW_ID_LENGTH,
+        "matching": "Точный регистрационный номер в выбранном реестре, все кандидаты сохраняются.",
+        "limitations": [
+            "Наличие записи или указанный в CSV срок не подтверждают текущий статус и допуск продажи.",
+            "Межверсионное сравнение и данные Galen отсутствуют в этой поставке.",
+        ],
+        "path": PATH,
+        "max_body_bytes": MAX_BODY_BYTES,
+        "requires_api_key_for_query": True,
+    }
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=PACKAGE, description=DESCRIPTION)
+    parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--transport", "-t", choices=("stdio", "http", "sse", "streamable-http"), default="stdio"
+    )
+    parser.add_argument("--host", choices=LOOPBACK_HOSTS, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--log-level", "-l", type=str.upper, choices=LOG_LEVELS)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    level = args.log_level or os.environ.get(f"{PREFIX}_LOG_LEVEL", "INFO").strip().upper()
+    if level not in LOG_LEVELS:
+        parser.error(f"{PREFIX}_LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be from 1 to 65535")
+    try:
+        Settings.from_env()
+    except ValueError as exc:
+        parser.error(str(exc))
+    logging.basicConfig(level=level)
+    if args.transport == "stdio":
+        mcp.run(transport="stdio", show_banner=False)
+    else:
+        mcp.run(
+            transport=args.transport,
+            host=args.host,
+            port=args.port,
+            show_banner=False,
+            host_origin_protection=True,
+            allowed_hosts=[],
+            allowed_origins=[],
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
