@@ -7,11 +7,12 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from . import __version__
 from .client import MAX_BODY_BYTES, PATH, ApiClient
@@ -22,7 +23,9 @@ from .schemas import (
     MAX_ROWS,
     MAX_TEXT_LENGTH,
     SOURCE_VERSION,
+    ContractDescription,
     OperationKey,
+    RegistryNames,
     Request,
     Response,
 )
@@ -45,7 +48,10 @@ async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, ApiClient]]:
 mcp = FastMCP(
     "mcp-vet-assortment",
     version=__version__,
-    instructions=DESCRIPTION,
+    instructions=(
+        f"{DESCRIPTION} Выпуск, коды реестров и поля запроса есть в describe_contract. "
+        "Затем check_veterinary_assortment сверяет позиции по точным регистрационным номерам."
+    ),
     lifespan=_lifespan,
     mask_error_details=True,
 )
@@ -58,12 +64,25 @@ mcp = FastMCP(
     output_schema=Response.model_json_schema(),
 )
 async def check_veterinary_assortment(
-    request: Request, ctx: Context, idempotency_key: OperationKey | None = None
+    request: Annotated[
+        Request, Field(description="До 100 позиций с реестром и регистрационным номером.")
+    ],
+    ctx: Context,
+    idempotency_key: Annotated[
+        OperationKey | None,
+        Field(description="UUIDv4 исходной операции для повтора. По умолчанию создаётся новый."),
+    ] = None,
 ) -> dict[str, Any]:
-    """Сверить регистрационные номера с выпуском реестров Россельхознадзора от 09.10.2026.
+    """Сверить до 100 позиций ветеринарных препаратов и кормовых добавок по номерам.
 
-    Укажите реестр vet для препаратов или feed для добавок. Ответ включает
-    точные совпадения и неоднозначности. Запрос учитывается в квоте API.
+    Укажите реестр vet для препаратов или feed для добавок. Ответ по каждой позиции
+    содержит точные совпадения, неоднозначность, отсутствие совпадений или номера.
+    Название, серия и форма служат для буквальной сверки найденных записей.
+    Используется выпуск от 09.10.2026. Текущий статус и допуск продажи проверяют отдельно.
+
+    Требуется API-ключ. Новая успешная операция расходует квоту API. Для получения
+    сохранённого результата без нового списания повторите тот же запрос с прежним
+    idempotency_key, API-ключом и API-хостом.
     """
     client = ctx.lifespan_context["api"]
     try:
@@ -73,27 +92,35 @@ async def check_veterinary_assortment(
     return result.model_dump(mode="json", exclude_unset=True)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
-def describe_contract() -> dict[str, Any]:
-    """Показать версии источников, лимиты и ограничения услуги. Квота не расходуется."""
-    return {
-        "source": "Россельхознадзор, реестры ветеринарных лекарственных препаратов и кормовых добавок",
-        "source_version": SOURCE_VERSION,
-        "registries": {"vet": "Ветеринарные препараты", "feed": "Кормовые добавки"},
-        "required_row_fields": ["registry", "registration_number"],
-        "optional_row_fields": ["row_id", "name", "series", "form"],
-        "max_rows": MAX_ROWS,
-        "max_text_length": MAX_TEXT_LENGTH,
-        "max_row_id_length": MAX_ROW_ID_LENGTH,
-        "matching": "Точный регистрационный номер в выбранном реестре, все кандидаты сохраняются.",
-        "limitations": [
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    ),
+)
+def describe_contract() -> ContractDescription:
+    """Посмотреть доступный выпуск, коды реестров и поля перед сверкой ассортимента.
+
+    Справка работает локально, без параметров, ключа и расхода квоты. Используйте её,
+    чтобы подготовить позиции для check_veterinary_assortment.
+    """
+    return ContractDescription(
+        source="Россельхознадзор, реестры ветеринарных лекарственных препаратов и кормовых добавок",
+        source_version=SOURCE_VERSION,
+        registries=RegistryNames(vet="Ветеринарные препараты", feed="Кормовые добавки"),
+        required_row_fields=["registry", "registration_number"],
+        optional_row_fields=["row_id", "name", "series", "form"],
+        max_rows=MAX_ROWS,
+        max_text_length=MAX_TEXT_LENGTH,
+        max_row_id_length=MAX_ROW_ID_LENGTH,
+        matching="Точный регистрационный номер в выбранном реестре, все кандидаты сохраняются.",
+        limitations=[
             "Наличие записи или указанный в CSV срок не подтверждают текущий статус и допуск продажи.",
             "Межверсионное сравнение и данные Galen отсутствуют в этой поставке.",
         ],
-        "path": PATH,
-        "max_body_bytes": MAX_BODY_BYTES,
-        "requires_api_key_for_query": True,
-    }
+        path=PATH,
+        max_body_bytes=MAX_BODY_BYTES,
+        requires_api_key_for_query=True,
+    )
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

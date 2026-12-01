@@ -35,12 +35,25 @@ RowId = Annotated[str, Field(max_length=MAX_ROW_ID_LENGTH)]
 
 
 class AssortmentRow(ContractModel):
-    registry: Literal["vet", "feed"]
-    registration_number: RowText
-    row_id: RowId | None = None
-    name: RowText | None = None
-    series: RowText | None = None
-    form: RowText | None = None
+    registry: Literal["vet", "feed"] = Field(
+        description="vet для ветеринарных препаратов, feed для кормовых добавок."
+    )
+    registration_number: RowText = Field(
+        description="Точный регистрационный номер. Пустая строка даёт исход missing_identifier."
+    )
+    row_id: RowId | None = Field(
+        default=None,
+        description="Уникальный ID позиции. Если поле опущено, используется номер позиции от 1.",
+    )
+    name: RowText | None = Field(
+        default=None, description="Ваше название для буквального сравнения с найденной записью."
+    )
+    series: RowText | None = Field(
+        default=None, description="Ваша серия для буквального сравнения с найденной записью."
+    )
+    form: RowText | None = Field(
+        default=None, description="Ваша форма для буквального сравнения с найденной записью."
+    )
 
     @field_validator("registration_number", "row_id", "name", "series", "form", mode="before")
     @classmethod
@@ -61,13 +74,15 @@ class AssortmentRow(ContractModel):
 
 class Request(ContractModel):
     schema_version: Literal["vet-delivery-request/v1"] = "vet-delivery-request/v1"
-    source_version: Literal["20261009"] = SOURCE_VERSION
+    source_version: Literal["20261009"] = Field(
+        default=SOURCE_VERSION, description="Доступный выпуск реестров от 9 октября 2026 года."
+    )
     assortment: Annotated[
         list[AssortmentRow],
         Field(
             min_length=1,
             max_length=MAX_ROWS,
-            description="Строки ассортимента с указанием реестра.",
+            description="От 1 до 100 позиций, для каждой укажите её реестр.",
         ),
     ]
 
@@ -80,6 +95,27 @@ class Request(ContractModel):
         if len(set(identifiers)) != len(identifiers):
             raise ValueError("row_id должны быть уникальными с учётом номеров строк по умолчанию")
         return self
+
+
+class RegistryNames(ContractModel):
+    vet: str
+    feed: str
+
+
+class ContractDescription(ContractModel):
+    source: str
+    source_version: str
+    registries: RegistryNames
+    required_row_fields: list[str]
+    optional_row_fields: list[str]
+    max_rows: int
+    max_text_length: int
+    max_row_id_length: int
+    matching: str
+    limitations: list[str]
+    path: str
+    max_body_bytes: int
+    requires_api_key_for_query: bool
 
 
 class EchoedRow(ContractModel):
