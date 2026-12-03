@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "atomno-mcp-vet-assortment"
-version = "0.1.0"
+version = "0.1.1"
 description = "Match veterinary medicines and feed additives against Rosselkhoznadzor registry snapshots."
 readme = "README.md"
 requires-python = ">=3.11"

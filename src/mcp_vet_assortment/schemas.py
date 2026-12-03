@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_ROWS = 100
 OperationKey = Annotated[
@@ -72,10 +73,21 @@ class AssortmentRow(ContractModel):
         return value
 
 
+def _check_snapshot_date(value: str) -> str:
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("Укажите существующую календарную дату выпуска в формате YYYYMMDD.") from None
+    return value
+
+
+SnapshotVersion = Annotated[str, Field(pattern=r"^[0-9]{8}$"), AfterValidator(_check_snapshot_date)]
+
+
 class Request(ContractModel):
     schema_version: Literal["vet-delivery-request/v1"] = "vet-delivery-request/v1"
-    source_version: Literal["20261009"] = Field(
-        default=SOURCE_VERSION, description="Доступный выпуск реестров от 9 октября 2026 года."
+    source_version: SnapshotVersion = Field(
+        default=SOURCE_VERSION, description="ID одного выпуска реестров в формате YYYYMMDD."
     )
     assortment: Annotated[
         list[AssortmentRow],

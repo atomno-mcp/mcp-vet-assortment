@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from uuid import UUID, uuid4
 
@@ -12,6 +13,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from pydantic import SecretStr, ValidationError
 
+import mcp_vet_assortment
 from mcp_vet_assortment.client import PATH, ApiClient
 from mcp_vet_assortment.config import PREFIX, Settings
 from mcp_vet_assortment.errors import DeliveryError
@@ -19,6 +21,7 @@ from mcp_vet_assortment.schemas import Request, Response
 
 TEST_KEY = "atn_mock_test_only"
 TOOL = "check_veterinary_assortment"
+PACKAGE_PATH = str(Path(mcp_vet_assortment.__file__).resolve().parents[1])
 
 
 @pytest.fixture
@@ -128,8 +131,15 @@ def test_verification_flags_keep_json_boolean_contract(samples, schema_mode):
         assert properties[field]["const"] is True
 
 
-async def test_real_client_over_stdio(samples):
+@pytest.mark.parametrize("new_version", [False, True], ids=["original", "explicit-new"])
+async def test_real_client_over_stdio(samples, new_version):
     request, expected = samples
+    if new_version:
+        request = {**request, "source_version": "20261103"}
+        expected["source_version"] = "20261103"
+        expected["snapshot_date"] = "2026-11-03"
+        for source in expected["sources"]:
+            source["snapshot_date"] = "2026-11-03"
     requests = []
     recorded_billing = set()
 
@@ -162,13 +172,18 @@ async def test_real_client_over_stdio(samples):
         parameters = StdioServerParameters(
             command=sys.executable,
             args=["-m", "mcp_vet_assortment.server"],
-            env={f"{PREFIX}_API_KEY": api_key, f"{PREFIX}_BASE_URL": endpoint, "PYTHONUTF8": "1"},
+            env={
+                f"{PREFIX}_API_KEY": api_key,
+                f"{PREFIX}_BASE_URL": endpoint,
+                "PYTHONPATH": PACKAGE_PATH,
+                "PYTHONUTF8": "1",
+            },
         )
         async with stdio_client(parameters) as (reader, writer):
             async with ClientSession(reader, writer) as session:
                 identity = await session.initialize()
                 assert identity.serverInfo.name == "mcp-vet-assortment"
-                assert identity.serverInfo.version == "0.1.0"
+                assert identity.serverInfo.version == mcp_vet_assortment.__version__
                 tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                 assert set(tools) == {TOOL, "describe_contract"}
                 assert tools[TOOL].outputSchema is not None
@@ -179,6 +194,10 @@ async def test_real_client_over_stdio(samples):
                 contract = await session.call_tool("describe_contract")
                 assert not contract.isError and contract.structuredContent["path"] == PATH
                 assert set(contract_schema["required"]) == set(contract.structuredContent)
+                assert contract.structuredContent["source_version"] == "20261009"
+                assert "list_sector_source_versions" in " ".join(
+                    contract.structuredContent["limitations"]
+                )
                 if positive:
                     bad = await session.call_tool(TOOL, {"request": {}})
                     assert bad.isError and not requests
@@ -332,10 +351,20 @@ async def test_body_size_limit_before_transport():
             ]
         },
         {"assortment": [{"registry": "unknown", "registration_number": "x"}]},
-        {"source_version": "20260909"},
+        {"source_version": "2026-11-03"},
+        {"source_version": 20261103},
+        {"source_version": "20261131"},
     ],
 )
 def test_product_specific_input_validation(samples, patch):
     doc = {**samples[0], **patch}
     with pytest.raises(ValidationError):
         Request.model_validate(doc)
+
+
+def test_snapshot_id_allows_explicit_date_and_keeps_default(samples):
+    baseline = samples[0]
+    without_id = {key: value for key, value in baseline.items() if key != "source_version"}
+    assert Request.model_validate(without_id).source_version == "20261009"
+    explicit = {**baseline, "source_version": "20261103"}
+    assert Request.model_validate(explicit).model_dump(exclude_none=True) == explicit
